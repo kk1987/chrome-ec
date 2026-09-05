@@ -165,3 +165,16 @@ DECLARE_HOOK(HOOK_CHIPSET_STARTUP, configure_input_current_limit,
 	     HOOK_PRIO_DEFAULT);
 DECLARE_HOOK(HOOK_CHIPSET_SHUTDOWN_COMPLETE, configure_input_current_limit,
 	     HOOK_PRIO_DEFAULT);
+
+/*
+ * Forced-shutdown floor, one point below where we tell the host the battery is
+ * critical (CONFIG_BATT_HOST_SHUTDOWN_PERCENTAGE in board.h). The default 3%
+ * sits above where a mainstream x86 laptop's OS policy would already have
+ * hibernated, which makes the EC - not the OS - the thing that decides when
+ * the machine goes down. Leave the voltage floor (batt_info->voltage_min) to
+ * do the physical protection.
+ */
+__override uint8_t board_set_battery_level_shutdown(void)
+{
+	return 1;
+}
