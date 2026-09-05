@@ -31,10 +31,11 @@ static const struct fan_conf fan_conf_0 = {
 };
 
 /*
- * Set maximum rpm at 4800/ minimum rpm at 1800.
+ * Max rpm 4800; min stable rpm 1300 (measured: holds down to ~960);
+ * start kick at 1800 for reliable spin-up from standstill.
  */
 static const struct fan_rpm fan_rpm_0 = {
-	.rpm_min = 1800,
+	.rpm_min = 1300,
 	.rpm_start = 1800,
 	.rpm_max = 4800,
 };
