@@ -144,6 +144,22 @@
 #define CONFIG_CHARGER_BQ25710_SENSE_RESISTOR_AC 10
 #undef CONFIG_CHARGER_INPUT_CURRENT_DERATE_PCT
 
+/*
+ * Low-battery safety net, aligned with mainstream x86 laptops: the OS power
+ * policy decides first and the EC only backstops it. Windows' own critical
+ * level here is 2%, and coreboot reports _BIX DesignCapacityLow at 2% of
+ * design capacity, so both sit at ~2%; tell the host at the same point and
+ * keep the EC's own forced shutdown one point below that
+ * (board_set_battery_level_shutdown() in board.c).
+ *
+ * The state-of-charge numbers are only half of the protection. The other half
+ * is the voltage branch of battery_too_low(), which trips at
+ * batt_info->voltage_min = 9000 mV (3.00 V/cell) and, unlike the gauge's SOC,
+ * tracks what the pack is actually doing under load.
+ */
+#undef CONFIG_BATT_HOST_SHUTDOWN_PERCENTAGE
+#define CONFIG_BATT_HOST_SHUTDOWN_PERCENTAGE 2
+
 /* PROCHOT defines */
 #define BATT_MAX_CONTINUE_DISCHARGE_WATT 66
 
