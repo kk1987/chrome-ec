@@ -189,6 +189,29 @@
 /* Runtime knob for the S4 -> S5 timeout, for measuring hibernate drain. */
 #define CONFIG_CMD_S4_TIMEOUT
 
+/*
+ * Seconds the EC waits in G3 (on battery) before putting itself into PSL
+ * hibernate. The upstream hour trades idle power for resume latency, on the
+ * theory that someone who just shut the machine down might power it back on
+ * shortly and would rather not wait for an EC cold boot. Two minutes still
+ * covers "shut down, changed my mind", and the wake sources that matter on
+ * brya - ACOK, the power button and LID_OPEN - are hibernate wake pins, so
+ * they work either side of the transition.
+ *
+ * This is a preference, not a power fix. Eight hours in G3 with the timer
+ * disabled left the pack reading the same 4723 mAh it started at. The gauge
+ * sat clamped at 100% throughout, so that is a bound rather than a
+ * measurement, but the 1275 mW this board draws in S4 would have cost about
+ * 890 mAh over the same eight hours, a fifth of the pack and far more than a
+ * clamp can hide. What the EC actually costs in G3 is unmeasured and small.
+ *
+ * Only applies on battery: the G3 handler in power/common.c skips hibernating
+ * entirely while extpower_is_present(). Runtime-tunable with the `hibdelay`
+ * console command.
+ */
+#undef CONFIG_HIBERNATE_DELAY_SEC
+#define CONFIG_HIBERNATE_DELAY_SEC 120
+
 /* PS2 defines */
 #define CONFIG_8042_AUX
 #define CONFIG_PS2
