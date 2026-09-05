@@ -21,6 +21,17 @@
 
 #define CONFIG_MP2964
 
+/* Console */
+/*
+ * Console output ring, read back by `ectool console`. The npcx default of 1024
+ * bytes holds only about 24 seconds of a quiet EC, which is not enough to find
+ * a rare event (a battery SMBus NAK retry, a PSL wake) after the fact. 8 KB is
+ * about three minutes and costs 7 KB of RAM out of the ~28 KB free.
+ * Must stay a power of two (BUILD_ASSERT in common/uart_buffering.c).
+ */
+#undef CONFIG_UART_TX_BUF_SIZE
+#define CONFIG_UART_TX_BUF_SIZE 8192
+
 /* Sensors */
 #undef CONFIG_TABLET_MODE
 #undef CONFIG_TABLET_MODE_SWITCH
