@@ -189,6 +189,22 @@
 /* Runtime knob for the S4 -> S5 timeout, for measuring hibernate drain. */
 #define CONFIG_CMD_S4_TIMEOUT
 
+/*
+ * Seconds the EC waits in G3 (on battery) before putting itself into PSL
+ * hibernate. The default hour is a latency/idle-power trade-off aimed at
+ * someone who might power the machine back on shortly. At the measured ~1.3 W
+ * this platform draws with the AP off but the EC awake, that hour costs about
+ * 1.3 Wh every time the machine is put away, which is the wrong side of the
+ * trade for these two units. Two minutes still covers "shut down, changed my
+ * mind" without leaving the EC running all evening.
+ *
+ * Only applies on battery: the G3 handler in power/common.c skips hibernating
+ * entirely while extpower_is_present(). Runtime-tunable with the `hibdelay`
+ * console command.
+ */
+#undef CONFIG_HIBERNATE_DELAY_SEC
+#define CONFIG_HIBERNATE_DELAY_SEC 120
+
 /* PS2 defines */
 #define CONFIG_8042_AUX
 #define CONFIG_PS2
