@@ -185,6 +185,21 @@
 #define PROCHOT_DEASSERTION_ADAPTER_RATIO 100
 #define PROCHOT_DEASSERTION_ADAPTER_BATT_RATIO 90
 
+/*
+ * Seconds the EC waits in G3 (on battery) before putting itself into PSL
+ * hibernate. The default hour is a latency/idle-power trade-off aimed at
+ * someone who might power the machine back on shortly; two minutes still
+ * covers "shut down, changed my mind" without leaving the EC awake all
+ * evening. The EC's own draw in G3 has not been measured on this board, so
+ * this is a preference rather than a measured win.
+ *
+ * Only applies on battery: the G3 handler in power/common.c skips hibernating
+ * entirely while extpower_is_present(). Runtime-tunable with the `hibdelay`
+ * console command.
+ */
+#undef CONFIG_HIBERNATE_DELAY_SEC
+#define CONFIG_HIBERNATE_DELAY_SEC 120
+
 /* PS2 defines */
 #define CONFIG_8042_AUX
 #define CONFIG_PS2
