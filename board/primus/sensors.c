@@ -97,8 +97,9 @@ static const struct ec_thermal_config thermal_cpu = {
 	.temp_host_release = {
 		[EC_TEMP_THRESH_HIGH] = C_TO_K(65),
 	},
-	.temp_fan_off = C_TO_K(35),
-	.temp_fan_max = C_TO_K(50),
+	/* Fan curve endpoints (see thermal.c); runtime-tunable: thermalset */
+	.temp_fan_off = C_TO_K(42),
+	.temp_fan_max = C_TO_K(66),
 };
 
 static const struct ec_thermal_config thermal_ssd = {
@@ -109,8 +110,7 @@ static const struct ec_thermal_config thermal_ssd = {
 	.temp_host_release = {
 		[EC_TEMP_THRESH_HIGH] = C_TO_K(65),
 	},
-	.temp_fan_off = C_TO_K(40),
-	.temp_fan_max = C_TO_K(55),
+	/* fan is driven by TEMP_SENSOR_1_DDR_SOC only */
 };
 
 /*
@@ -134,8 +134,7 @@ static const struct ec_thermal_config thermal_inductor = {
 	.temp_host_release = {
 		[EC_TEMP_THRESH_HIGH] = C_TO_K(65),
 	},
-	.temp_fan_off = C_TO_K(40),
-	.temp_fan_max = C_TO_K(55),
+	/* fan is driven by TEMP_SENSOR_1_DDR_SOC only */
 };
 
 /*

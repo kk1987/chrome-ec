@@ -5,6 +5,7 @@
  * Test charge_state behavior
  */
 
+#include "battery.h"
 #include "battery_smart.h"
 #include "charge_state.h"
 #include "chipset.h"
@@ -12,6 +13,7 @@
 #include "gpio.h"
 #include "hooks.h"
 #include "host_command.h"
+#include "i2c.h"
 #include "math_util.h"
 #include "power.h"
 #include "task.h"
@@ -131,6 +133,42 @@ test_static int wait_charging_state(void)
 	state = led_pwr_get_state();
 	ccprintf("[CHARGING TEST] state = %d\n", state);
 	return state;
+}
+
+/*
+ * Battery read failure injection. sb_read() is test_mockable; everything
+ * not failed is passed to the mock smart battery in board/host/battery.c.
+ */
+#define SB_FAIL_ALL 0x10000
+test_static int sb_fail_cmd = -1;
+test_static int sb_fail_left; /* reads still to fail, -1 = forever */
+test_static int sb_fail_count; /* failures injected so far */
+
+int sb_read(int cmd, int *param)
+{
+	if (sb_fail_left != 0 &&
+	    (sb_fail_cmd == SB_FAIL_ALL || sb_fail_cmd == cmd)) {
+		if (sb_fail_left > 0)
+			sb_fail_left--;
+		sb_fail_count++;
+		return EC_ERROR_UNKNOWN;
+	}
+	return i2c_read16(I2C_PORT_BATTERY, BATTERY_ADDR_FLAGS, cmd, param);
+}
+
+test_static void sb_fail(int cmd, int count)
+{
+	sb_fail_cmd = cmd;
+	sb_fail_left = count;
+	sb_fail_count = 0;
+}
+
+/* Physical presence as seen by the (mocked) board presence detection. */
+test_static enum battery_present mock_batt_present = BP_YES;
+
+enum battery_present battery_is_present(void)
+{
+	return mock_batt_present;
 }
 
 test_static int charge_control(enum ec_charge_control_mode mode)
@@ -1134,9 +1172,274 @@ test_static int test_battery_sustainer_with_idle(void)
 	return EC_SUCCESS;
 }
 
+/*
+ * What the host sees (EC memmap) while the battery intermittently fails to
+ * answer: EC_BATT_FLAG_INVALID_DATA is not published (and the host is not
+ * notified) until the error has persisted for
+ * CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS.  The capacity and voltage fields
+ * keep their last good values throughout - this branch does not poison them
+ * when the flag is set.
+ */
+test_static int test_transient_battery_read_error(void)
+{
+	const int *memmap_volt = (int *)host_get_memmap(EC_MEMMAP_BATT_VOLT);
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	const uint8_t present = EC_BATT_FLAG_AC_PRESENT |
+				EC_BATT_FLAG_BATT_PRESENT;
+	const int volt = battery_get_info()->voltage_normal;
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	wait_charging_state();
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_EQ(*memmap_flags & (present | EC_BATT_FLAG_INVALID_DATA), present,
+		"%d");
+	ev_clear(EC_HOST_EVENT_BATTERY_STATUS);
+
+	/* A burst of NAKs within the retry budget is absorbed by the retry. */
+	sb_fail(SB_VOLTAGE, CONFIG_BATTERY_SB_READ_RETRY_COUNT);
+	wait_charging_state();
+	TEST_EQ(sb_fail_count, CONFIG_BATTERY_SB_READ_RETRY_COUNT, "%d");
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(ev_is_clear(EC_HOST_EVENT_BATTERY_STATUS));
+
+	/*
+	 * One register keeps failing: the last good value is held and the
+	 * host is not told anything until the debounce time has passed.
+	 */
+	sb_fail(SB_VOLTAGE, -1);
+	wait_charging_state();
+	TEST_ASSERT(sb_fail_count > CONFIG_BATTERY_SB_READ_RETRY_COUNT);
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(ev_is_clear(EC_HOST_EVENT_BATTERY_STATUS));
+
+	for (i = 0; i < 4; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(ev_is_set(EC_HOST_EVENT_BATTERY_STATUS));
+
+	/* Recovery is immediate and the host is told about it. */
+	sb_fail(-1, 0);
+	ev_clear(EC_HOST_EVENT_BATTERY_STATUS);
+	wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(ev_is_set(EC_HOST_EVENT_BATTERY_STATUS));
+
+	return EC_SUCCESS;
+}
+
+/*
+ * A battery that stops answering entirely toggles BATT_FLAG_RESPONSIVE and
+ * makes the charger re-read the static info. That must not make the host
+ * believe that the pack or the AC adapter went away.
+ */
+test_static int test_unresponsive_battery_keeps_presence(void)
+{
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	const uint8_t present = EC_BATT_FLAG_AC_PRESENT |
+				EC_BATT_FLAG_BATT_PRESENT;
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	wait_charging_state();
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	sb_fail(SB_FAIL_ALL, -1);
+	for (i = 0; i < 5; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	sb_fail(-1, 0);
+	wait_charging_state();
+	wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	return EC_SUCCESS;
+}
+
+/*
+ * A static refresh that fails must not publish a blank picture. Once
+ * update_static_battery_info() returns an error, process_charge_state() skips
+ * update_dynamic_battery_info(), so whatever the static path leaves in the
+ * memmap is what the host keeps looking at - possibly for seconds. Clearing
+ * the caches there would show "no battery, no AC, 0% capacity, no design
+ * capacity", which non-ChromeOS ACPI clients act on.
+ */
+test_static int test_static_read_failure_keeps_last_good(void)
+{
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const int *memmap_dcap = (int *)host_get_memmap(EC_MEMMAP_BATT_DCAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	int good_dcap;
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	sb_write(SB_DESIGN_CAPACITY, 0x8000);
+	wait_charging_state();
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	/*
+	 * A presence change is what asks for a static refresh, so cycle the
+	 * pack once with the gauge answering to get the static fields filled
+	 * in and remember what a good picture looks like.
+	 */
+	mock_batt_present = BP_NO;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	mock_batt_present = BP_YES;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	good_dcap = *memmap_dcap;
+	TEST_ASSERT(good_dcap != 0);
+
+	/* Now do it again with the gauge mute, so the static refresh fails. */
+	mock_batt_present = BP_NO;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	sb_fail(SB_FAIL_ALL, -1);
+	mock_batt_present = BP_YES;
+	for (i = 0; i < 5; i++)
+		wait_charging_state();
+
+	TEST_EQ(*memmap_dcap, good_dcap, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+
+	/* Recovery restores everything. */
+	sb_fail(-1, 0);
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_BATT_PRESENT);
+	TEST_EQ(*memmap_dcap, good_dcap, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	return EC_SUCCESS;
+}
+
+/*
+ * AC presence does not come from the gauge, so a failing static refresh must
+ * not republish a stale copy of it. extpower_handle_update() writes that bit
+ * into the memmap from the hook task while update_static_battery_info()
+ * rewrites the whole flags byte from the charger task, and a static refresh
+ * that keeps failing also stops update_dynamic_battery_info() from ever
+ * running - so a stale bit put back here would stand for as long as the gauge
+ * stays mute, not just for one cycle.
+ */
+test_static int test_static_read_failure_tracks_ac(void)
+{
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	int i;
+
+	test_setup(1);
+	wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+
+	/* Park the charger task in a static refresh that keeps failing. */
+	mock_batt_present = BP_NO;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	sb_fail(SB_FAIL_ALL, -1);
+	mock_batt_present = BP_YES;
+	for (i = 0; i < 5; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+
+	/* Unplug while it is still failing. */
+	gpio_set_level(GPIO_AC_PRESENT, 0);
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_AC_PRESENT));
+
+	/* And plug back in, still failing. */
+	gpio_set_level(GPIO_AC_PRESENT, 1);
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+
+	/* Recovery leaves it truthful too. */
+	sb_fail(-1, 0);
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+
+	return EC_SUCCESS;
+}
+
+/*
+ * A pack that is physically removed (presence detection says BP_NO) keeps
+ * failing the static reads, so the dynamic info is never refreshed again:
+ * the static path itself must then report the battery as absent (while AC
+ * presence stays truthful), and reinsertion must restore everything.
+ */
+test_static int test_removed_battery_reports_absent(void)
+{
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	wait_charging_state();
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_BATT_PRESENT);
+
+	mock_batt_present = BP_NO;
+	sb_fail(SB_FAIL_ALL, -1);
+	/* Enough iterations to clear CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS. */
+	for (i = 0; i < 5; i++)
+		wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_BATT_PRESENT));
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	/*
+	 * The capacity field keeps its last good value: with BATT_PRESENT
+	 * clear the host knows there is nothing to read it from.
+	 */
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	mock_batt_present = BP_YES;
+	sb_fail(-1, 0);
+	wait_charging_state();
+	wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_BATT_PRESENT);
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_AC_PRESENT);
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	return EC_SUCCESS;
+}
+
 void run_test(int argc, const char **argv)
 {
 	RUN_TEST(test_charge_state);
+	RUN_TEST(test_transient_battery_read_error);
+	RUN_TEST(test_unresponsive_battery_keeps_presence);
+	RUN_TEST(test_static_read_failure_keeps_last_good);
+	RUN_TEST(test_static_read_failure_tracks_ac);
+	RUN_TEST(test_removed_battery_reports_absent);
 	RUN_TEST(test_low_battery);
 	RUN_TEST(test_high_temp_battery);
 	RUN_TEST(test_cold_battery_with_ac);
