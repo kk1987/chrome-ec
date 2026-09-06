@@ -1754,6 +1754,7 @@
 #undef CONFIG_CMD_RTC
 #undef CONFIG_CMD_RTC_ALARM
 #define CONFIG_CMD_RW
+#undef CONFIG_CMD_S4_TIMEOUT
 #undef CONFIG_CMD_S5_TIMEOUT
 #undef CONFIG_CMD_SCRATCHPAD
 #undef CONFIG_CMD_SEVEN_SEG_DISPLAY
@@ -3897,6 +3898,22 @@
 
 /* Advertise S4 residency */
 #undef CONFIG_POWER_S4_RESIDENCY
+
+/*
+ * Seconds to stay in S4 before dropping to S5 (and from there to G3).
+ *
+ * An AP that is hibernated parks the EC in S4 indefinitely: SLP_S4# is
+ * asserted but SLP_S5# is not, so the chipset handler has nothing to act on.
+ * Anything hung off the S5 transition - HOOK_CHIPSET_SHUTDOWN, and the G3
+ * idle timer that leads to CONFIG_HIBERNATE_DELAY_SEC - then never runs.
+ *
+ * Reaching S5 needs the rails forced down first, or the chipset handler
+ * bounces straight back to S4 (see the POWER_S4 case in power/common.c).
+ *
+ * Zero or negative disables the timeout and restores the old behaviour of
+ * parking in S4 forever.
+ */
+#define CONFIG_S4_INACTIVITY_TIMEOUT 30
 
 /* Support detecting failure to enter a sleep state (S0ix/S3) */
 #undef CONFIG_POWER_SLEEP_FAILURE_DETECTION

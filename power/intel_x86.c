@@ -276,7 +276,13 @@ enum power_state common_intel_x86_power_handle_state(enum power_state state)
 			return power_wait_s5_rtc_reset();
 #endif
 
-		if (chipset_get_sleep_signal(SYS_SLEEP_S5) == 1)
+		/*
+		 * A hibernated AP holds SLP_S5# deasserted, so this test would
+		 * read "the AP wants to come up" and undo an S4 -> G3 exit the
+		 * EC started on purpose.
+		 */
+		if (!power_s4_exit_to_g3() &&
+		    chipset_get_sleep_signal(SYS_SLEEP_S5) == 1)
 			return POWER_S5S4; /* Power up to next state */
 		break;
 
