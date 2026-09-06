@@ -9,10 +9,12 @@
 #include "charge_state.h"
 #include "common.h"
 #include "console.h"
+#include "extpower.h"
 #include "hooks.h"
 #include "host_command.h"
 #include "math_util.h"
 #include "printf.h"
+#include "timer.h"
 #include "util.h"
 
 #define CPRINTF(format, args...) cprintf(CC_CHARGER, format, ##args)
@@ -217,6 +219,9 @@ int update_static_battery_info(void)
 	int rv, ret;
 
 	struct battery_static_info *const bs = &battery_static[BATT_IDX_MAIN];
+	const struct battery_static_info saved_static = *bs;
+	const struct ec_response_battery_dynamic_info saved_dynamic =
+		battery_dynamic[BATT_IDX_MAIN];
 
 	/* Clear all static information. */
 	memset(bs, 0, sizeof(*bs));
@@ -278,18 +283,124 @@ int update_static_battery_info(void)
 	    !is_battery_string_reliable(bs->type_ext))
 		rv |= EC_ERROR_UNKNOWN;
 
-	/* Zero the dynamic entries. They'll come next. */
-	memset(&battery_dynamic[BATT_IDX_MAIN], 0,
-	       sizeof(battery_dynamic[BATT_IDX_MAIN]));
+	if (rv) {
+		/*
+		 * process_charge_state() only calls
+		 * update_dynamic_battery_info() once the static info is good,
+		 * so whatever is published from here stays in the memmap until
+		 * a later attempt succeeds - which, with a gauge that is busy
+		 * NAKing, can be many seconds.
+		 *
+		 * Publishing the cleared caches tells the host "no battery, no
+		 * AC, 0% capacity, no design capacity, empty strings". ACPI
+		 * clients other than ChromeOS powerd act on that: Windows
+		 * shows the crossed-out battery icon and can run its
+		 * critical-battery action, and FreeBSD/UPower reports the pack
+		 * as discharging at 0%. Put the last good picture back
+		 * instead.
+		 *
+		 * The values are stale, so say so with
+		 * EC_BATT_FLAG_INVALID_DATA. On this branch that flag is
+		 * purely informational - battery_update() publishes whatever
+		 * battery_dynamic holds either way - so marking the data does
+		 * not cost the host the readings the way it would on a branch
+		 * that blanks them when the flag is set.
+		 *
+		 * A pack that presence detection says is really gone is the
+		 * exception: there the stale data must not survive, or a
+		 * removed battery would keep being reported as present for as
+		 * long as the static reads keep failing.
+		 */
+		if (charge_get_status()->batt.is_present != BP_NO) {
+			*bs = saved_static;
+			battery_dynamic[BATT_IDX_MAIN] = saved_dynamic;
+			battery_dynamic[BATT_IDX_MAIN].flags |=
+				EC_BATT_FLAG_INVALID_DATA;
+		} else {
+			/*
+			 * No pack, so its readings are meaningless and must
+			 * go. Only the flags below survive.
+			 */
+			memset(&battery_dynamic[BATT_IDX_MAIN], 0,
+			       sizeof(battery_dynamic[BATT_IDX_MAIN]));
+			battery_dynamic[BATT_IDX_MAIN].flags =
+				EC_BATT_FLAG_INVALID_DATA;
+		}
 
-	if (rv)
+		/*
+		 * EC_BATT_FLAG_AC_PRESENT is the charger's, not the gauge's,
+		 * and it is known good whether or not the reads worked, so it
+		 * is rebuilt here rather than carried over with the rest of
+		 * the picture. extpower_handle_update() publishes the same bit
+		 * straight into the memmap from the hook task; taking it from
+		 * the same place it does keeps the two from disagreeing, which
+		 * matters because battery_update() below writes the whole
+		 * flags byte and would otherwise put a stale bit back over the
+		 * one the hook task just wrote. The readings and the flags
+		 * derived from them are deliberately left stale - saying so is
+		 * what EC_BATT_FLAG_INVALID_DATA is for.
+		 */
+		if (extpower_is_present())
+			battery_dynamic[BATT_IDX_MAIN].flags |=
+				EC_BATT_FLAG_AC_PRESENT;
+		else
+			battery_dynamic[BATT_IDX_MAIN].flags &=
+				~EC_BATT_FLAG_AC_PRESENT;
+
 		charge_problem(PR_STATIC_UPDATE, rv);
+	} else {
+		/* Zero the dynamic entries. They'll come next. */
+		memset(&battery_dynamic[BATT_IDX_MAIN], 0,
+		       sizeof(battery_dynamic[BATT_IDX_MAIN]));
+	}
 
 #ifdef HAS_TASK_HOSTCMD
 	battery_memmap_refresh(BATT_IDX_MAIN);
 #endif
 
 	return rv;
+}
+
+/*
+ * Decide whether the host should be told that the dynamic data is invalid.
+ *
+ * Smart battery gauges NAK transactions now and then (b/410996664), so a
+ * BATT_FLAG_BAD_* bit is usually a transient error. Publishing it at once
+ * raises EC_HOST_EVENT_BATTERY_STATUS and tells the host its battery reading
+ * is not to be trusted, so hold the flag back until the error has persisted
+ * for CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS.
+ *
+ * On branches that still poison the memmap with EC_MEMMAP_BATT_UNKNOWN_VALUE
+ * when this flag is set, the debounce also keeps the last good capacity and
+ * voltage visible, which matters because ACPI clients other than ChromeOS
+ * powerd read the unknown value as 0% / -1% and may hibernate.  This branch
+ * no longer does that - battery_update() always publishes the last values it
+ * has - so here the debounce only suppresses spurious host events.
+ *
+ * If the host already sees invalid data there is nothing good to hold on to
+ * and the flag is published immediately.
+ */
+static bool battery_publish_invalid_data(bool data_is_bad,
+					 bool host_sees_invalid)
+{
+	static timestamp_t bad_since;
+
+	if (!data_is_bad) {
+		bad_since.val = 0;
+		return false;
+	}
+
+	if (host_sees_invalid)
+		return true;
+
+	if (!bad_since.val) {
+		bad_since = get_time();
+		if (CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS == 0)
+			return true;
+	}
+
+	return get_time().val - bad_since.val >=
+	       CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS * MSEC;
 }
 
 void update_dynamic_battery_info(void)
@@ -325,7 +436,8 @@ void update_dynamic_battery_info(void)
 		batt_present = 0;
 	}
 
-	if (curr->batt.flags & BATT_FLAG_BAD_ANY)
+	if (battery_publish_invalid_data(curr->batt.flags & BATT_FLAG_BAD_ANY,
+					 bd->flags & EC_BATT_FLAG_INVALID_DATA))
 		tmp |= EC_BATT_FLAG_INVALID_DATA;
 
 	if (!(curr->batt.flags & BATT_FLAG_BAD_VOLTAGE))
