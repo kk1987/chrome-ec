@@ -72,7 +72,13 @@ static void thermal_control(void)
 	int fmax = 0;
 	int temp_fan_configured = 0;
 #else
-	int temp[TEMP_SENSOR_COUNT];
+	/*
+	 * Fed to board_override_fan_control() below, indexed by sensor id.
+	 * Only entries whose read succeeded are written, so a sensor that
+	 * fails keeps its last good value rather than picking up whatever
+	 * temp_sensor_read() left in t.
+	 */
+	static int temp[TEMP_SENSOR_COUNT];
 #endif
 #endif
 
@@ -96,15 +102,14 @@ static void thermal_control(void)
 		/* read one */
 		rv = temp_sensor_read(i, &t);
 
-#if defined(CONFIG_FANS) && defined(CONFIG_CUSTOM_FAN_CONTROL)
-		/* Store all sensors value */
-		temp[i] = K_TO_C(t);
-#endif
-
 		if (rv != EC_SUCCESS)
 			continue;
 		else
 			num_sensors_read++;
+
+#if defined(CONFIG_FANS) && defined(CONFIG_CUSTOM_FAN_CONTROL)
+		temp[i] = K_TO_C(t);
+#endif
 
 		/* check all the limits */
 		for (j = 0; j < EC_TEMP_THRESH_COUNT; j++) {
