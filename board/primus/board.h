@@ -185,6 +185,14 @@
 #define PROCHOT_DEASSERTION_ADAPTER_RATIO 100
 #define PROCHOT_DEASSERTION_ADAPTER_BATT_RATIO 90
 
+/* Power sequencing */
+/*
+ * Runtime knob for the soft-off idle timeout. power/common.c uses the same
+ * budget for S5->G3 and for the S4->S5->G3 exit a hibernated AP needs, which
+ * is the path this board's hibernate drain was measured on.
+ */
+#define CONFIG_CMD_S5_TIMEOUT
+
 /*
  * Seconds the EC waits in G3 (on battery) before putting itself into PSL
  * hibernate. The default hour is a latency/idle-power trade-off aimed at
