@@ -565,6 +565,17 @@
 #define CONFIG_BATTERY_INIT_TYPE_RETRY_COUNT 0
 
 /*
+ * Smart battery fuel gauges occasionally NAK an SMBus transaction while they
+ * are busy with internal housekeeping (b/410996664). battery_get_params()
+ * retries a failed register read up to this many times per call (a shared
+ * budget across all registers read in that call) before flagging the
+ * parameter as BATT_FLAG_BAD_*, waiting CONFIG_BATTERY_SB_READ_RETRY_DELAY_MS
+ * between attempts. Set the count to 0 to disable retries.
+ */
+#define CONFIG_BATTERY_SB_READ_RETRY_COUNT 2
+#define CONFIG_BATTERY_SB_READ_RETRY_DELAY_MS 5
+
+/*
  * Critical battery shutdown timeout (seconds)
  *
  * If the battery is at extremely low charge (and discharging) or extremely
