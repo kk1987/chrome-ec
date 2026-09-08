@@ -14,11 +14,14 @@
 #include "test_util.h"
 #include "util.h"
 
+#include <limits.h>
+
 /* Test state */
 static int fail_on_first, fail_on_last;
 static int read_count, write_count;
 struct batt_params batt;
 static int cmd_to_fail;
+static int fail_rv = EC_ERROR_UNKNOWN;
 
 void battery_compensate_params(struct batt_params *batt)
 {
@@ -39,6 +42,8 @@ static void reset_and_fail_on(int first, int last, int cmd)
 {
 	/* We're not initializing the fake battery, so everything reads zero */
 	memset(&batt, 0, sizeof(typeof(batt)));
+	/* A pack known to be absent is not retried; pretend it is present. */
+	batt.is_present = BP_YES;
 	cmd_to_fail = cmd;
 	reset_counters(first, last);
 }
@@ -48,10 +53,10 @@ int sb_read(int cmd, int *param)
 {
 	read_count++;
 	if (read_count >= fail_on_first && read_count <= fail_on_last)
-		return EC_ERROR_UNKNOWN;
+		return fail_rv;
 
 	if (cmd == cmd_to_fail)
-		return EC_ERROR_UNKNOWN;
+		return fail_rv;
 
 	return i2c_read16(I2C_PORT_BATTERY, BATTERY_ADDR_FLAGS, cmd, param);
 }
@@ -66,6 +71,7 @@ int sb_write(int cmd, int param)
 static int test_param_failures(void)
 {
 	int i, num_reads;
+	const int retries = CONFIG_BATTERY_SB_READ_RETRY_COUNT;
 
 	/* No failures */
 	reset_and_fail_on(0, 0, -1);
@@ -76,17 +82,46 @@ static int test_param_failures(void)
 	/* Save the max number of reads. */
 	num_reads = read_count;
 
-	/* Just a single failure */
+	/*
+	 * A single transient failure (a busy gauge NAKing once) is absorbed
+	 * by the retry: the read is repeated and nothing is flagged bad.
+	 */
 	for (i = 1; i <= num_reads; i++) {
 		reset_and_fail_on(i, i, -1);
 		battery_get_params(&batt);
+		TEST_ASSERT(!(batt.flags & BATT_FLAG_BAD_ANY));
+		TEST_ASSERT(batt.flags & BATT_FLAG_RESPONSIVE);
+		TEST_ASSERT(read_count > num_reads);
+	}
+
+	/* Up to CONFIG_BATTERY_SB_READ_RETRY_COUNT consecutive failures too */
+	for (i = 1; i <= num_reads; i++) {
+		reset_and_fail_on(i, i + retries - 1, -1);
+		battery_get_params(&batt);
+		TEST_ASSERT(!(batt.flags & BATT_FLAG_BAD_ANY));
+		TEST_ASSERT(batt.flags & BATT_FLAG_RESPONSIVE);
+		TEST_ASSERT(read_count > num_reads);
+	}
+
+	/*
+	 * One failure more than the retry budget: that parameter is flagged
+	 * bad, the budget is exhausted and the remaining reads are not
+	 * retried (but succeed), so the battery is still responsive. At most
+	 * <retries> extra reads happen (fewer when the failing read sits
+	 * inside a helper that then skips its remaining reads).
+	 */
+	for (i = 1; i <= num_reads; i++) {
+		reset_and_fail_on(i, i + retries, -1);
+		battery_get_params(&batt);
 		TEST_ASSERT(batt.flags & BATT_FLAG_BAD_ANY);
 		TEST_ASSERT(batt.flags & BATT_FLAG_RESPONSIVE);
+		TEST_ASSERT(read_count > num_reads - retries);
+		TEST_ASSERT(read_count <= num_reads + retries);
 	}
 
 	/* Once it fails, it keeps failing */
 	for (i = 1; i <= num_reads; i++) {
-		reset_and_fail_on(i, num_reads, -1);
+		reset_and_fail_on(i, INT_MAX, -1);
 		battery_get_params(&batt);
 		TEST_ASSERT(batt.flags & BATT_FLAG_BAD_ANY);
 		if (i == 1)
@@ -95,6 +130,19 @@ static int test_param_failures(void)
 		else
 			TEST_ASSERT(batt.flags & BATT_FLAG_RESPONSIVE);
 	}
+
+	/*
+	 * A cut-off battery is never retried: no I2C transaction happened.
+	 * (Fewer reads than num_reads because the capacity helpers give up
+	 * after their first failed read.)
+	 */
+	reset_and_fail_on(0, 0, -1);
+	fail_rv = EC_ERROR_ACCESS_DENIED;
+	reset_counters(1, INT_MAX);
+	battery_get_params(&batt);
+	TEST_ASSERT(!(batt.flags & BATT_FLAG_RESPONSIVE));
+	TEST_ASSERT(read_count <= num_reads);
+	fail_rv = EC_ERROR_UNKNOWN;
 
 	return EC_SUCCESS;
 }
@@ -180,7 +228,7 @@ static int test_flags(void)
 	battery_get_params(&batt);
 	TEST_ASSERT(batt.flags & BATT_FLAG_RESPONSIVE);
 
-	reset_counters(1, read_count);
+	reset_counters(1, INT_MAX);
 	battery_get_params(&batt);
 	TEST_ASSERT(!(batt.flags & BATT_FLAG_RESPONSIVE));
 
