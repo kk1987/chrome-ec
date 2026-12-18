@@ -553,9 +553,13 @@ void battery_get_params(struct batt_params *batt)
 
 #if defined(CONFIG_BATTERY_PRESENT_CUSTOM) || \
 	defined(CONFIG_BATTERY_PRESENT_GPIO)
-	/* Hardware can tell us for certain */
+	/*
+	 * Hardware can tell us for certain. BP_NOT_SURE is a connected pack
+	 * whose gauge is not answering yet (ship mode, or a deeply discharged
+	 * pack); it must not become BP_NO, or it never gets precharged.
+	 */
 	batt_new.is_present = battery_is_present();
-	if (batt_new.is_present != BP_YES) {
+	if (batt_new.is_present == BP_NO) {
 		batt->is_present = BP_NO;
 		batt->flags = BATT_FLAG_BAD_ANY;
 		return;
