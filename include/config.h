@@ -576,6 +576,15 @@
 #define CONFIG_BATTERY_SB_READ_RETRY_DELAY_MS 5
 
 /*
+ * Time (ms) that battery communication errors must persist before the EC
+ * publishes EC_BATT_FLAG_INVALID_DATA to the host and raises
+ * EC_HOST_EVENT_BATTERY_STATUS. Smart gauges NAK often enough that reporting
+ * every transient failure churns the host's battery state for no reason.
+ * Set to 0 to report errors at once.
+ */
+#define CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS 2000
+
+/*
  * Critical battery shutdown timeout (seconds)
  *
  * If the battery is at extremely low charge (and discharging) or extremely

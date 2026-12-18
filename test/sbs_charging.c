@@ -141,11 +141,36 @@ test_static int wait_charging_state(void)
 	return state;
 }
 
+/*
+ * Per-register failure injection: sb_fail() kills one register (or
+ * SB_FAIL_ALL) a set number of times, -1 for forever, and counts what it
+ * injected.
+ */
+#define SB_FAIL_ALL 0x10000
+test_static int sb_fail_cmd = -1;
+test_static int sb_fail_left; /* reads still to fail, -1 = forever */
+test_static int sb_fail_count; /* failures injected so far */
+
 int sb_read(int cmd, int *param)
 {
 	if (sb_reads_fail)
 		return EC_ERROR_UNKNOWN;
+
+	if (sb_fail_left != 0 &&
+	    (sb_fail_cmd == SB_FAIL_ALL || sb_fail_cmd == cmd)) {
+		if (sb_fail_left > 0)
+			sb_fail_left--;
+		sb_fail_count++;
+		return EC_ERROR_UNKNOWN;
+	}
 	return i2c_read16(I2C_PORT_BATTERY, BATTERY_ADDR_FLAGS, cmd, param);
+}
+
+test_static void sb_fail(int cmd, int count)
+{
+	sb_fail_cmd = cmd;
+	sb_fail_left = count;
+	sb_fail_count = 0;
 }
 
 enum battery_present battery_is_present(void)
@@ -181,6 +206,7 @@ test_static void test_setup(int on_ac)
 	const struct battery_info *bat_info = battery_get_info();
 
 	reset_mocks();
+	sb_fail(-1, 0);
 
 	/* 50% of charge */
 	sb_write(SB_RELATIVE_STATE_OF_CHARGE, 50);
@@ -1154,6 +1180,109 @@ test_static int test_battery_sustainer_with_idle(void)
 	return EC_SUCCESS;
 }
 
+test_static int test_transient_battery_read_error(void)
+{
+	const int *memmap_volt = (int *)host_get_memmap(EC_MEMMAP_BATT_VOLT);
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	const uint8_t present = EC_BATT_FLAG_AC_PRESENT |
+				EC_BATT_FLAG_BATT_PRESENT;
+	const int volt = battery_get_info()->voltage_normal;
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	wait_charging_state();
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_EQ(*memmap_flags & (present | EC_BATT_FLAG_INVALID_DATA), present,
+		"%d");
+	ev_clear(EC_HOST_EVENT_BATTERY_STATUS);
+
+	/* A burst of NAKs within the retry budget is absorbed by the retry. */
+	sb_fail(SB_VOLTAGE, CONFIG_BATTERY_SB_READ_RETRY_COUNT);
+	wait_charging_state();
+	TEST_EQ(sb_fail_count, CONFIG_BATTERY_SB_READ_RETRY_COUNT, "%d");
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(ev_is_clear(EC_HOST_EVENT_BATTERY_STATUS));
+
+	/*
+	 * One register keeps failing: the last good value is held and the
+	 * host is not told anything until the debounce time has passed.
+	 */
+	sb_fail(SB_VOLTAGE, -1);
+	wait_charging_state();
+	TEST_ASSERT(sb_fail_count > CONFIG_BATTERY_SB_READ_RETRY_COUNT);
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_ASSERT(ev_is_clear(EC_HOST_EVENT_BATTERY_STATUS));
+
+	for (i = 0; i < 4; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(ev_is_set(EC_HOST_EVENT_BATTERY_STATUS));
+
+	/* Recovery is immediate and the host is told about it. */
+	sb_fail(-1, 0);
+	ev_clear(EC_HOST_EVENT_BATTERY_STATUS);
+	wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_EQ(*memmap_volt, volt, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+	TEST_ASSERT(ev_is_set(EC_HOST_EVENT_BATTERY_STATUS));
+
+	return EC_SUCCESS;
+}
+
+test_static int test_unresponsive_battery_keeps_presence(void)
+{
+	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
+	const uint8_t *memmap_flags = host_get_memmap(EC_MEMMAP_BATT_FLAG);
+	const uint8_t present = EC_BATT_FLAG_AC_PRESENT |
+				EC_BATT_FLAG_BATT_PRESENT;
+	int i;
+
+	test_setup(1);
+	sb_write(SB_REMAINING_CAPACITY, 0x7800);
+	sb_write(SB_DESIGN_CAPACITY, 0x8000);
+	wait_charging_state();
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	/*
+	 * A presence change is what asks for a static refresh, and the
+	 * dynamic info only follows once static has been published for this
+	 * insertion. Cycle once with the gauge answering.
+	 */
+	mock_batt_present = BP_NO;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	mock_batt_present = BP_YES;
+	for (i = 0; i < 3; i++)
+		wait_charging_state();
+	TEST_ASSERT(*(int *)host_get_memmap(EC_MEMMAP_BATT_DCAP) != 0);
+
+	sb_fail(SB_FAIL_ALL, -1);
+	for (i = 0; i < 5; i++)
+		wait_charging_state();
+	TEST_ASSERT(*memmap_flags & EC_BATT_FLAG_INVALID_DATA);
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	sb_fail(-1, 0);
+	wait_charging_state();
+	wait_charging_state();
+	TEST_ASSERT(!(*memmap_flags & EC_BATT_FLAG_INVALID_DATA));
+	TEST_EQ(*memmap_flags & present, present, "%d");
+	TEST_EQ(*memmap_cap, 0x7800, "%d");
+
+	return EC_SUCCESS;
+}
+
 test_static int test_static_read_failure_keeps_last_good(void)
 {
 	const int *memmap_cap = (int *)host_get_memmap(EC_MEMMAP_BATT_CAP);
@@ -1314,6 +1443,8 @@ test_static int test_unresponsive_battery_gets_precharged(void)
 void run_test(int argc, const char **argv)
 {
 	RUN_TEST(test_charge_state);
+	RUN_TEST(test_transient_battery_read_error);
+	RUN_TEST(test_unresponsive_battery_keeps_presence);
 	RUN_TEST(test_static_read_failure_keeps_last_good);
 	RUN_TEST(test_static_read_failure_tracks_ac);
 	RUN_TEST(test_removed_battery_reports_absent);
