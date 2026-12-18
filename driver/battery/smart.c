@@ -495,10 +495,53 @@ static bool battery_want_charge(struct batt_params *batt)
 	return false;
 }
 
+/*
+ * Decide whether a failed battery register read may be retried, and wait the
+ * retry delay if so. The budget is shared by all reads of one
+ * battery_get_params() call so the worst-case added latency is bounded by
+ * CONFIG_BATTERY_SB_READ_RETRY_COUNT * (I2C timeout + retry delay).
+ *
+ * EC_ERROR_ACCESS_DENIED means the battery is (being) cut off and no I2C
+ * transaction was attempted, so a retry can never succeed.
+ */
+static bool sb_retry_allowed(int rv, int cmd, int *budget)
+{
+	if (rv == EC_ERROR_ACCESS_DENIED || *budget <= 0)
+		return false;
+
+	(*budget)--;
+	CPRINTS("read 0x%02x failed (%d), retry (%d left)", cmd, rv, *budget);
+	crec_msleep(CONFIG_BATTERY_SB_READ_RETRY_DELAY_MS);
+	return true;
+}
+
+/* sb_read() with bounded retry, see sb_retry_allowed(). */
+static int sb_read_retry(int cmd, int *param, int *budget)
+{
+	int rv = sb_read(cmd, param);
+
+	while (rv && sb_retry_allowed(rv, cmd, budget))
+		rv = sb_read(cmd, param);
+
+	return rv;
+}
+
+/* Same as sb_read_retry() for the helpers that wrap more than one read. */
+static int sb_call_retry(int (*read)(int *), int cmd, int *param, int *budget)
+{
+	int rv = read(param);
+
+	while (rv && sb_retry_allowed(rv, cmd, budget))
+		rv = read(param);
+
+	return rv;
+}
+
 void battery_get_params(struct batt_params *batt)
 {
 	struct batt_params batt_new;
 	int v;
+	int retry_budget = CONFIG_BATTERY_SB_READ_RETRY_COUNT;
 
 	/*
 	 * Start with a copy so that only valid fields will be updated. Note
@@ -521,7 +564,12 @@ void battery_get_params(struct batt_params *batt)
 		return;
 	}
 #endif
-	if (sb_read(SB_TEMPERATURE, &batt_new.temperature) &&
+	/* A pack known to be physically absent is not worth retrying. */
+	if (batt->is_present == BP_NO)
+		retry_budget = 0;
+
+	if (sb_read_retry(SB_TEMPERATURE, &batt_new.temperature,
+			  &retry_budget) &&
 	    fake_temperature < 0)
 		batt_new.flags |= BATT_FLAG_BAD_TEMPERATURE;
 
@@ -529,35 +577,41 @@ void battery_get_params(struct batt_params *batt)
 	if (fake_temperature >= 0)
 		batt_new.temperature = fake_temperature;
 
-	if (sb_read(SB_RELATIVE_STATE_OF_CHARGE, &batt_new.state_of_charge) &&
+	if (sb_read_retry(SB_RELATIVE_STATE_OF_CHARGE,
+			  &batt_new.state_of_charge, &retry_budget) &&
 	    fake_state_of_charge < 0)
 		batt_new.flags |= BATT_FLAG_BAD_STATE_OF_CHARGE;
 
-	if (sb_read(SB_VOLTAGE, &batt_new.voltage))
+	if (sb_read_retry(SB_VOLTAGE, &batt_new.voltage, &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_VOLTAGE;
 
 	/* This is a signed 16-bit value. */
-	if (sb_read(SB_CURRENT, &v))
+	if (sb_read_retry(SB_CURRENT, &v, &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_CURRENT;
 	else
 		batt_new.current = (int16_t)v;
 
-	if (sb_read(SB_AVERAGE_CURRENT, &v))
+	if (sb_read_retry(SB_AVERAGE_CURRENT, &v, &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_AVERAGE_CURRENT;
 
-	if (sb_read(SB_CHARGING_VOLTAGE, &batt_new.desired_voltage))
+	if (sb_read_retry(SB_CHARGING_VOLTAGE, &batt_new.desired_voltage,
+			  &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_DESIRED_VOLTAGE;
 
-	if (sb_read(SB_CHARGING_CURRENT, &batt_new.desired_current))
+	if (sb_read_retry(SB_CHARGING_CURRENT, &batt_new.desired_current,
+			  &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_DESIRED_CURRENT;
 
-	if (battery_remaining_capacity(&batt_new.remaining_capacity))
+	if (sb_call_retry(battery_remaining_capacity, SB_REMAINING_CAPACITY,
+			  &batt_new.remaining_capacity, &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_REMAINING_CAPACITY;
 
-	if (battery_full_charge_capacity(&batt_new.full_capacity))
+	if (sb_call_retry(battery_full_charge_capacity, SB_FULL_CHARGE_CAPACITY,
+			  &batt_new.full_capacity, &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_FULL_CAPACITY;
 
-	if (battery_status(&batt_new.status))
+	if (sb_call_retry(battery_status, SB_BATTERY_STATUS, &batt_new.status,
+			  &retry_budget))
 		batt_new.flags |= BATT_FLAG_BAD_STATUS;
 
 	/* If any of those reads worked, the battery is responsive */

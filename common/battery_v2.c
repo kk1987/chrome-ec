@@ -14,6 +14,7 @@
 #include "host_command.h"
 #include "math_util.h"
 #include "printf.h"
+#include "timer.h"
 #include "util.h"
 
 #define CPRINTF(format, args...) cprintf(CC_CHARGER, format, ##args)
@@ -324,6 +325,43 @@ int update_static_battery_info(void)
 	return EC_SUCCESS;
 }
 
+/*
+ * Decide whether the host should be told that the dynamic data is invalid.
+ *
+ * Smart battery gauges NAK transactions now and then (b/410996664), so a
+ * BATT_FLAG_BAD_* bit is usually a transient error. Publishing it at once
+ * raises EC_HOST_EVENT_BATTERY_STATUS and tells the host its battery reading
+ * is not to be trusted, so hold the flag back until the error has persisted
+ * for CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS. battery_update() publishes the
+ * last values it has either way, so the host keeps seeing real numbers while
+ * the flag is held back.
+ *
+ * If the host already sees invalid data there is nothing good to hold on to
+ * and the flag is published immediately.
+ */
+static bool battery_publish_invalid_data(bool data_is_bad,
+					 bool host_sees_invalid)
+{
+	static timestamp_t bad_since;
+
+	if (!data_is_bad) {
+		bad_since.val = 0;
+		return false;
+	}
+
+	if (host_sees_invalid)
+		return true;
+
+	if (!bad_since.val) {
+		bad_since = get_time();
+		if (CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS == 0)
+			return true;
+	}
+
+	return get_time().val - bad_since.val >=
+	       CONFIG_BATTERY_INVALID_DATA_DEBOUNCE_MS * MSEC;
+}
+
 void update_dynamic_battery_info(void)
 {
 	static int batt_present;
@@ -357,7 +395,8 @@ void update_dynamic_battery_info(void)
 		batt_present = 0;
 	}
 
-	if (curr->batt.flags & BATT_FLAG_BAD_ANY)
+	if (battery_publish_invalid_data(curr->batt.flags & BATT_FLAG_BAD_ANY,
+					 bd->flags & EC_BATT_FLAG_INVALID_DATA))
 		tmp |= EC_BATT_FLAG_INVALID_DATA;
 
 	if (!(curr->batt.flags & BATT_FLAG_BAD_VOLTAGE))
